@@ -174,3 +174,4 @@ experiments/*p2.sh
 logs/
 *.sdf
 *.pkl
+checkpoints/
