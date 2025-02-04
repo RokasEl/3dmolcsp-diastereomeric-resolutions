@@ -1,3 +1,12 @@
+# A fork of 3DMolCSP to run comparative experiments against the [Diastereomeric Resolutions](...) package
+
+## Changes made to the original code
+
+In the `./notebooks` directory, there are notebooks showing the needed data preprocessing. After generating the SDF files, we used the `./preprocess/gen_conformers.py` script to generate the 3D conformations. Note, we modified the script to remove getting the column speed ratio from the SDF file since our data correspond to diastereomeric salt resolutions rather than chiral columns.
+
+
+Original README.md content below:
+
 # 3DMolCSP
 
 [![CC BY-NC-SA 4.0][cc-by-nc-sa-shield]][cc-by-nc-sa] (free for academic use) 

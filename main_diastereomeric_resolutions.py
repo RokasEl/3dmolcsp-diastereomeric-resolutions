@@ -1,0 +1,458 @@
+"""
+Date: 2022-11-23 11:29:36
+LastEditors: yuhhong
+LastEditTime: 2022-12-12 12:57:28
+"""
+
+import argparse
+import numpy as np
+import pandas as pd
+import pickle
+import pathlib
+from tqdm import tqdm
+import yaml
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from torch.utils.data import (
+    DataLoader,
+    SubsetRandomSampler,
+    WeightedRandomSampler,
+    ConcatDataset,
+    StackDataset,
+    TensorDataset,
+    random_split,
+)
+from torch.utils.tensorboard import SummaryWriter
+from torch.optim.lr_scheduler import MultiStepLR
+import random
+
+from rdkit import Chem
+
+# suppress rdkit warning
+from rdkit import RDLogger
+
+RDLogger.DisableLog("rdApp.*")
+from sklearn.metrics import roc_auc_score, accuracy_score
+
+from dataset import DiastereomericResolutionDataset
+from model import MolNet_Diastereomeric_resolutions
+from utils import set_seed, CE_loss
+
+
+def canonicalize_smiles(smiles: str) -> str:
+    return Chem.MolToSmiles(Chem.MolFromSmiles(smiles))
+
+
+SOLVENT_MAP = {
+    "MeCN": "CC#N",
+    "EtOH": "CCO",
+    "IPA": "CC(O)C",
+    "Acetone": "CC(=O)C",
+    "THF": "O1CCCC1",
+    "EtOAc": "CC(=O)OCC",
+    "MeOH": "CO",
+    "EtOH/H2O 10:1": "CCO",
+    "MeCN/H2O 10:1": "CC#N",
+    "MEK": "CC(=O)CC",
+    "DCE": "ClCCCl",
+    "Toluene": "c1ccccc1C",
+    "iPrOAc": "CC(=O)OC(C)C",
+    "tBME": "COC(C)C",
+    "2,2,2-TRIFLUOROETHANOL": "FC(F)(F)CO",
+    "MeCN/H2O 9:1": "CC#N",
+    "Water": "O",
+    "DMF": "C(=O)N(C)C",
+    "Cyclopentylmethylether": "C1CCCC1OC",
+    "n-BuOH": "CCCCO",
+    "EtCN (Propyronitrile)": "CCC#N",
+    "Benzonitrile": "c1ccccc1C#N",
+    "Me-THP": "O1CCC(C)CC1",
+    "t-AmOH": "CC(C)(C)O",
+    "DIPE": "CC(C)OC(C)C",
+    "H2O": "O",
+    "ipa": "CC(C)O",
+    "CC(C)=O": "CC(C)=O",
+    "CCOC(C)=O": "CCOC(C)=O",
+    "CC(=O)OC(C)C": "CC(=O)OC(C)C",
+    "COC(C)(C)C": "COC(C)(C)C",
+    "OCC(F)(F)F": "OCC(F)(F)F",
+    "COC1CCCC1": "COC1CCCC1",
+    "CCC#N": "CCC#N",
+    "N#Cc1ccccc1": "N#Cc1ccccc1",
+    "4-MeTHP": "O1CCC(C)CC1",
+    "tAMOH": "CC(C)(C)O",
+    "CC(C)OC(C)C": "CC(C)OC(C)C",
+    "ClCCl": "ClCCl",
+}
+UNIQUE_SOLVENT_VALUES = {smi for smi in SOLVENT_MAP.values()} 
+SOLVENT_ENCODING = {smi: i for i, smi in enumerate(UNIQUE_SOLVENT_VALUES)}
+
+
+def solvent_to_onehot(solvent: str) -> torch.Tensor:
+    if pd.isnull(solvent):
+        return torch.zeros(len(SOLVENT_ENCODING))
+    smi = SOLVENT_MAP[solvent]
+    idx = SOLVENT_ENCODING[smi]
+    onehot = torch.zeros(len(SOLVENT_ENCODING))
+    onehot[idx] = 1
+    return onehot
+
+
+def get_solvent_encoding(df: pd.DataFrame) -> torch.Tensor:
+    solv1_onehot = torch.stack([solvent_to_onehot(solv) for solv in df["solvent_1"]])
+    solv2_onehot = torch.stack([solvent_to_onehot(solv) for solv in df["solvent_2"]])
+    solv_1_fraction = torch.tensor(df["solvent_1_frac"].values).unsqueeze(-1)
+    return solv1_onehot * solv_1_fraction + solv2_onehot * (1 - solv_1_fraction)
+
+
+def get_label_balanced_sampler(labels: torch.Tensor) -> WeightedRandomSampler:
+    class_counts = torch.bincount(labels)
+    print(f"Class counts: {class_counts}")
+    class_weights = 1.0 / class_counts.float()
+    weights = class_weights[labels]
+    weights /= weights.sum()
+    sampler = WeightedRandomSampler(
+        weights=weights.cpu().numpy().flatten(), # type: ignore
+        num_samples=len(weights),
+        replacement=True,
+    )
+    return sampler
+
+
+def train(
+    model: MolNet_Diastereomeric_resolutions,
+    device,
+    loader,
+    optimizer,
+    batch_size,
+    num_points,
+):
+    y_true = []
+    y_pred = []
+    for step, batch in enumerate(tqdm(loader, desc="Iteration")):
+        *components, solv, y = batch
+        comps_permuted = []
+        for comp in components:
+            comp = comp.to(device).to(torch.float32)
+            comp = comp.permute(0, 2, 1)
+            comps_permuted.append(comp)
+        solv = solv[0].to(device).to(torch.float32)
+        y = y[0].to(device)
+        idx_base = (
+            torch.arange(0, batch_size, device=device).view(-1, 1, 1) * num_points
+        )
+
+        model.train()
+        pred = model(*comps_permuted, solvent=solv, idx_base=idx_base)
+        # print('pred', pred.size())
+        assert pred.shape == y.shape
+        loss = F.binary_cross_entropy(pred, y.float())
+        loss.backward()
+
+        optimizer.step()
+        optimizer.zero_grad()
+
+        y_true.append(y.detach().cpu())
+        y_pred.append(pred.detach().cpu())
+
+    y_true = torch.cat(y_true, dim=0)
+    y_pred = torch.cat(y_pred, dim=0)
+    return y_true, y_pred
+
+
+def eval(model, device, loader, batch_size, num_points):
+    model.eval()
+    y_true = []
+    y_pred = []
+    smiles_list = []
+    id_list = []
+    mbs = []
+    for _, batch in enumerate(tqdm(loader, desc="Iteration")):
+        *components, solv, y = batch
+        comps_permuted = []
+        for comp in components:
+            comp = comp.to(device).to(torch.float32)
+            comp = comp.permute(0, 2, 1)
+            comps_permuted.append(comp)
+        solv = solv[0].to(device).to(torch.float32)
+        y = y[0].to(device)
+        idx_base_len = comps_permuted[0].shape[0]
+        idx_base = (
+            torch.arange(0, idx_base_len, device=device).view(-1, 1, 1) * num_points
+        )
+
+        with torch.no_grad():
+            pred = model(*comps_permuted, solvent=solv, idx_base=idx_base)
+
+        y_true.append(y.detach().cpu())
+        y_pred.append(pred.detach().cpu())
+
+    y_true = torch.cat(y_true, dim=0)
+    y_pred = torch.cat(y_pred, dim=0)
+    return y_true, y_pred
+
+
+def batch_filter(supp):
+    for mol in supp:  # remove empty molecule
+        if mol is None:
+            continue
+        if len(Chem.MolToMolBlock(mol).split("\n")) <= 6:
+            continue
+        yield mol
+
+
+if __name__ == "__main__":
+    # Training settings
+    parser = argparse.ArgumentParser(description="3DMolCSP (train)")
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="./configs/molnet_train_s.yaml",
+        help="Path to configuration",
+    )
+    parser.add_argument(
+        "--log_dir", type=str, default="./logs/", help="tensorboard log directory"
+    )
+    parser.add_argument(
+        "--resume_path", type=str, default="", help="Pretrained model path"
+    )
+    parser.add_argument(
+        "--transfer", action="store_true", help="Whether to load the pretrained encoder"
+    )
+
+    parser.add_argument(
+        "--device", type=int, default=0, help="which gpu to use if any (default: 0)"
+    )
+    parser.add_argument(
+        "--no_cuda", type=bool, default=False, help="enables CUDA training"
+    )
+
+    args = parser.parse_args()
+    args.cuda = not args.no_cuda and torch.cuda.is_available()
+
+    set_seed(42)
+
+    # load the configuration file
+    with open(args.config, "r") as f:
+        config = yaml.load(f, Loader=yaml.FullLoader)
+
+    device = (
+        torch.device("cuda:" + str(args.device))
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    model = MolNet_Diastereomeric_resolutions(config["model_para"], args.device).to(
+        device
+    )
+    num_params = sum(p.numel() for p in model.parameters())
+    # print(f'{str(model)} #Params: {num_params}')
+    print("#Params: {}".format(num_params))
+
+    print("Loading the data...")
+    df = pd.read_csv(config["paths"]["train_data"])
+    with open(config["paths"]["index_file"], "rb") as f:
+        smi2idx = pickle.load(f)
+    reactant_indices = [
+        smi2idx[canonicalize_smiles(smiles)] for smiles in df["reactant"]
+    ]
+    separator_indices = [
+        smi2idx[canonicalize_smiles(smiles)] for smiles in df["separator"]
+    ]
+    all_mols = Chem.SDMolSupplier(config["paths"]["all_data"])
+
+    reactant_supp = [all_mols[idx] for idx in reactant_indices]
+    separator_supp = [all_mols[idx] for idx in separator_indices]
+    assert all(
+        [
+            mol.GetIntProp("mol_index") == idx
+            for mol, idx in zip(reactant_supp, reactant_indices)
+        ]
+    )
+    assert all(
+        [
+            mol.GetIntProp("mol_index") == idx
+            for mol, idx in zip(separator_supp, separator_indices)
+        ]
+    )
+
+    reactant_set = DiastereomericResolutionDataset(
+        reactant_supp, num_points=config["model_para"]["num_atoms"], flipping=False
+    )
+    reactant_set_ena = DiastereomericResolutionDataset(
+        separator_supp, num_points=config["model_para"]["num_atoms"], flipping=True
+    )
+    separator_set = DiastereomericResolutionDataset(
+        separator_supp, num_points=config["model_para"]["num_atoms"], flipping=False
+    )
+    solvent_set = TensorDataset(get_solvent_encoding(df))
+    labels = TensorDataset(torch.tensor(df["success"].values))
+
+    train_set = StackDataset(
+        reactant_set, reactant_set_ena, separator_set, solvent_set, labels
+    )
+
+    train_size = int(config["train_para"]["train_ratio"] * len(train_set))
+    val_size = len(train_set) - train_size
+    train_dataset, val_dataset = random_split(train_set, [train_size, val_size])
+    *_, train_labels = train_dataset.dataset.datasets
+    train_sampler = get_label_balanced_sampler(train_labels[:][0])
+    train_loader = DataLoader(
+        train_set,
+        batch_size=config["train_para"]["batch_size"],
+        num_workers=config["train_para"]["num_workers"],
+        drop_last=True,
+        sampler=train_sampler,
+    )
+
+    valid_loader = DataLoader(
+        val_dataset,
+        batch_size=config["train_para"]["batch_size"],
+        num_workers=config["train_para"]["num_workers"],
+        drop_last=False,
+    )
+
+    print(
+        f"Loaded {len(train_set)} training samples and {len(val_dataset)} validation samples."
+    )
+
+    optimizer = optim.Adam(
+        model.parameters(),
+        lr=config["train_para"]["lr"],
+        weight_decay=config["train_para"]["weight_decay"],
+    )
+    scheduler = MultiStepLR(
+        optimizer,
+        milestones=config["train_para"]["scheduler"]["milestones"],
+        gamma=config["train_para"]["scheduler"]["gamma"],
+    )
+    best_valid_auc = 0
+    best_valid_acc = 0
+
+    if args.resume_path != "":
+        if args.transfer:
+            print("Load the pretrained encoder...")
+            state_dict = torch.load(args.resume_path, map_location=device)[
+                "model_state_dict"
+            ]
+            encoder_dict = {}
+            for name, param in state_dict.items():
+                if name.startswith("encoder"):
+                    encoder_dict[name] = param
+            model.load_state_dict(encoder_dict, strict=False)
+        else:
+            print("Load the checkpoints...")
+            model.load_state_dict(
+                torch.load(args.resume_path, map_location=device)["model_state_dict"]
+            )
+            optimizer.load_state_dict(
+                torch.load(args.resume_path, map_location=device)[
+                    "optimizer_state_dict"
+                ]
+            )
+            scheduler.load_state_dict(
+                torch.load(args.resume_path, map_location=device)[
+                    "scheduler_state_dict"
+                ]
+            )
+            best_valid_auc = torch.load(args.resume_path, map_location=device)[
+                "best_val_auc"
+            ]
+
+    model.to(device)
+
+    if config["paths"]["model_checkpoint"] != "":
+        checkpoint_dir = pathlib.Path(config["paths"]["model_checkpoint"])
+        checkpoint_dir.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        checkpoint_dir = ""
+
+    if args.log_dir != "":
+        writer = SummaryWriter(log_dir=args.log_dir)
+
+    early_stop_step = 5
+    early_stop_patience = 0
+    for epoch in range(1, config["train_para"]["epochs"] + 1):
+        print("\n=====Epoch {}".format(epoch))
+
+        print("Training...")
+        y_true, y_pred = train(
+            model,
+            device,
+            train_loader,
+            optimizer,
+            config["train_para"]["batch_size"],
+            config["model_para"]["num_atoms"],
+        )
+        train_auc = roc_auc_score(
+            np.array(y_true),
+            y_pred,
+            multi_class="raise",
+        )
+        train_acc = accuracy_score(y_true, y_pred > 0.5)
+
+        print("Evaluating...")
+        y_true, y_pred = eval(
+            model,
+            device,
+            valid_loader,
+            config["train_para"]["batch_size"],
+            config["model_para"]["num_atoms"],
+        )
+        try:
+            valid_auc = roc_auc_score(
+                np.array(y_true),
+                y_pred,
+                multi_class="raise",
+            )
+        except:
+            valid_auc = np.nan
+
+        valid_acc = accuracy_score(y_true, y_pred > 0.5)
+
+        print(
+            "Train ACC: {} Train AUC: {}\nValid ACC: {} Valid AUC: {}\n".format(
+                train_acc, train_auc, valid_acc, valid_auc
+            )
+        )
+
+        if args.log_dir != "":
+            writer.add_scalar("valid/auc", valid_auc, epoch)
+            writer.add_scalar("train/auc", train_auc, epoch)
+
+        if (not np.isnan(valid_auc) and valid_auc > best_valid_auc) or (
+            np.isnan(valid_auc) and valid_acc >= best_valid_acc
+        ):
+            best_valid_acc = valid_acc
+            best_valid_auc = valid_auc
+            if checkpoint_dir != "":
+                print("Saving checkpoint...")
+                checkpoint = {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                    "best_val_auc": best_valid_auc,
+                    "num_params": num_params,
+                }
+                torch.save(checkpoint, checkpoint_dir.as_posix())
+            early_stop_patience = 0
+            print("Early stop patience reset")
+        else:
+            early_stop_patience += 1
+            print(
+                "Early stop count: {}/{}".format(early_stop_patience, early_stop_step)
+            )
+
+        scheduler.step()
+        print("Best ACC so far: {}".format(best_valid_acc))
+        print("Best AUC so far: {}".format(best_valid_auc))
+
+        if early_stop_patience == early_stop_step:
+            print("Early stop!")
+            break
+
+    if args.log_dir != "":
+        writer.close()

@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.vscode
 
 # C extensions
 *.so
@@ -170,3 +171,6 @@ notebooks/
 vis/
 experiments/*p1.sh
 experiments/*p2.sh
+logs/
+*.sdf
+*.pkl

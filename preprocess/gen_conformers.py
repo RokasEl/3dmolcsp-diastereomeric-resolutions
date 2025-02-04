@@ -54,19 +54,16 @@ if __name__ == "__main__":
 
     # 1. extract SMILES list from datasets
     smiles_list = []
-    prop_dict = {}
     id_list = []
-    adduct_list = []
-    csp_category = []
+    mol_indices = {}
+
+
     
     supp = Chem.SDMolSupplier(args.path)
-    prop_dict['k2/k1'] = []
     for idx, mol in enumerate(supp):
         smiles_list.append(Chem.MolToSmiles(mol))
-        prop_dict['k2/k1'].append(mol.GetProp('k2/k1'))
         id_list.append('chira_'+str(idx).zfill(6))
-        adduct_list.append(mol.GetProp('encode_mobile_phase')) 
-        csp_category.append(mol.GetProp('mobile_phase_category'))
+        mol_indices[idx] = mol.GetIntProp("mol_index")
 
     # 2. generate conformers of 2D, ETKDG, ETKDGv3 and OMEGA
     out_supp = []
@@ -110,19 +107,12 @@ if __name__ == "__main__":
         if args.conf_type == 'etkdg' or args.conf_type == 'etkdgv3' or args.conf_type == '2d': 
             mol_from_smiles.SetProp('id', str(id_list[idx]))
             mol_from_smiles.SetProp('smiles', str(smiles_list[idx]))
-            mol_from_smiles.SetProp('adduct', str(adduct_list[idx]))
-            mol_from_smiles.SetProp('csp_category', str(csp_category[idx]))
-            for task in prop_dict.keys():
-                mol_from_smiles.SetProp(task, str(prop_dict[task][idx]))
+            mol_from_smiles.SetIntProp('mol_index', mol_indices[idx])
             out_supp.append(mol_from_smiles)
         # oechem
         else: 
             oechem.OESetSDData(mol_from_smiles, 'id', str(id_list[idx]))
             oechem.OESetSDData(mol_from_smiles, 'smiles', str(smiles_list[idx]))
-            oechem.OESetSDData(mol_from_smiles, 'adduct', str(adduct_list[idx]))
-            oechem.OESetSDData(mol_from_smiles, 'csp_category', str(csp_category[idx]))
-            for task in prop_dict.keys(): 
-                oechem.OESetSDData(mol_from_smiles, task, str(prop_dict[task][idx]))
             out_supp.append(mol_from_smiles)
 
 
