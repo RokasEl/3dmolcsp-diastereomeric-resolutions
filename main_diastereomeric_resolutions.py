@@ -333,7 +333,7 @@ if __name__ == "__main__":
     print("#Params: {}".format(num_params))
 
     print("Loading the data...")
-    df = pd.read_csv(config["paths"]["train_data"]).iloc[:500]
+    df = pd.read_csv(config["paths"]["train_data"])
     with open(config["paths"]["index_file"], "rb") as f:
         smi2idx = pickle.load(f)
     reactant_indices = [
