@@ -15,33 +15,31 @@ from tqdm import tqdm
 import yaml
 
 import torch
-import torch.nn as nn
 import torch.optim as optim
 import torch.nn.functional as F
 from torch.utils.data import (
     DataLoader,
-    SubsetRandomSampler,
     WeightedRandomSampler,
-    ConcatDataset,
     StackDataset,
     TensorDataset,
     random_split,
 )
 from torch.utils.tensorboard import SummaryWriter
 from torch.optim.lr_scheduler import MultiStepLR
-import random
 
 from rdkit import Chem
 
 # suppress rdkit warning
 from rdkit import RDLogger
 
-RDLogger.DisableLog("rdApp.*")
+
 from sklearn.metrics import roc_auc_score, accuracy_score
 
 from dataset import DiastereomericResolutionDataset
 from model import MolNet_Diastereomeric_resolutions
-from utils import set_seed, CE_loss
+from utils import set_seed
+
+RDLogger.DisableLog("rdApp.*")
 
 
 def canonicalize_smiles(smiles: str) -> str:
@@ -184,6 +182,7 @@ def train(
     optimizer,
     batch_size,
     num_points,
+    is_regression: bool = False,
 ):
     y_true = []
     y_pred = []
@@ -195,16 +194,20 @@ def train(
             comp = comp.permute(0, 2, 1)
             comps_permuted.append(comp)
         solv = solv[0].to(device).to(torch.float32)
-        y = y[0].to(device)
+        y = torch.stack(y, dim=1).to(device).float()
+        if y.shape[1] == 1:
+            y = y.squeeze(1)
         idx_base = (
             torch.arange(0, batch_size, device=device).view(-1, 1, 1) * num_points
         )
 
         model.train()
         pred = model(*comps_permuted, solvent=solv, idx_base=idx_base)
-        # print('pred', pred.size())
         assert pred.shape == y.shape
-        loss = F.binary_cross_entropy(pred, y.float())
+        if is_regression:
+            loss = F.mse_loss(pred, y)
+        else:
+            loss = F.binary_cross_entropy(pred, y)
         loss.backward()
 
         optimizer.step()
@@ -222,9 +225,6 @@ def eval(model, device, loader, batch_size, num_points):
     model.eval()
     y_true = []
     y_pred = []
-    smiles_list = []
-    id_list = []
-    mbs = []
     for _, batch in enumerate(tqdm(loader, desc="Iteration")):
         *components, solv, y = batch
         comps_permuted = []
@@ -233,7 +233,9 @@ def eval(model, device, loader, batch_size, num_points):
             comp = comp.permute(0, 2, 1)
             comps_permuted.append(comp)
         solv = solv[0].to(device).to(torch.float32)
-        y = y[0].to(device)
+        y = torch.stack(y, dim=1).to(device).float()
+        if y.shape[1] == 1:
+            y = y.squeeze(1)
         idx_base_len = comps_permuted[0].shape[0]
         idx_base = (
             torch.arange(0, idx_base_len, device=device).view(-1, 1, 1) * num_points
@@ -248,6 +250,26 @@ def eval(model, device, loader, batch_size, num_points):
     y_true = torch.cat(y_true, dim=0)
     y_pred = torch.cat(y_pred, dim=0)
     return y_true, y_pred
+
+
+def compute_metrics(
+    y_true: torch.Tensor, y_pred: torch.Tensor, is_regression: bool
+) -> dict:
+    y_true_np = y_true.numpy()
+    y_pred_np = y_pred.numpy()
+    metrics = {}
+    if is_regression:
+        metrics["loss_mfrac"] = np.mean((y_pred_np[:, 0] - y_true_np[:, 0]) ** 2)
+        metrics["loss_ee"] = np.mean((y_pred_np[:, 1] - y_true_np[:, 1]) ** 2)
+        metrics["loss"] = (metrics["loss_mfrac"] + metrics["loss_ee"]) / 2
+    else:
+        metrics["auc"] = roc_auc_score(y_true_np, y_pred_np, multi_class="raise")
+        metrics["acc"] = accuracy_score(y_true_np, y_pred_np > 0.5)
+    return metrics
+
+
+def check_improved(current: float, best: float, mode: str) -> bool:
+    return current < best if mode == "regression" else current > best
 
 
 def batch_filter(supp):
@@ -311,7 +333,7 @@ if __name__ == "__main__":
     print("#Params: {}".format(num_params))
 
     print("Loading the data...")
-    df = pd.read_csv(config["paths"]["train_data"])
+    df = pd.read_csv(config["paths"]["train_data"]).iloc[:500]
     with open(config["paths"]["index_file"], "rb") as f:
         smi2idx = pickle.load(f)
     reactant_indices = [
@@ -363,7 +385,9 @@ if __name__ == "__main__":
     val_size = len(train_set) - train_size
     train_dataset, val_dataset = random_split(train_set, [train_size, val_size])
     *_, train_labels = train_dataset.dataset.datasets
-    train_sampler = get_label_balanced_sampler(train_labels, mode="regression" if is_regression else "classification")
+    train_sampler = get_label_balanced_sampler(
+        train_labels, mode="regression" if is_regression else "classification"
+    )
     train_loader = DataLoader(
         train_set,
         batch_size=config["train_para"]["batch_size"],
@@ -393,8 +417,10 @@ if __name__ == "__main__":
         milestones=config["train_para"]["scheduler"]["milestones"],
         gamma=config["train_para"]["scheduler"]["gamma"],
     )
-    best_valid_auc = 0
-    best_valid_acc = 0
+    if is_regression:
+        best_valid_metric = float("inf")
+    else:
+        best_valid_metric = -float("inf")
 
     if args.resume_path != "":
         if args.transfer:
@@ -443,55 +469,70 @@ if __name__ == "__main__":
         print("\n=====Epoch {}".format(epoch))
 
         print("Training...")
-        y_true, y_pred = train(
+        y_true_train, y_pred_train = train(
             model,
             device,
             train_loader,
             optimizer,
             config["train_para"]["batch_size"],
             config["model_para"]["num_atoms"],
+            is_regression,
         )
-        train_auc = roc_auc_score(
-            np.array(y_true),
-            y_pred,
-            multi_class="raise",
-        )
-        train_acc = accuracy_score(y_true, y_pred > 0.5)
+        train_metrics = compute_metrics(y_true_train, y_pred_train, is_regression)
+        if is_regression:
+            print(
+                "Train Loss (mfrac): {:.4f} | Train Loss (ee): {:.4f} | Avg Train Loss: {:.4f}".format(
+                    train_metrics["loss_mfrac"],
+                    train_metrics["loss_ee"],
+                    train_metrics["loss"],
+                )
+            )
+        else:
+            print(
+                "Train ACC: {} | Train AUC: {}".format(
+                    train_metrics["acc"], train_metrics["auc"]
+                )
+            )
 
         print("Evaluating...")
-        y_true, y_pred = eval(
+        y_true_val, y_pred_val = eval(
             model,
             device,
             valid_loader,
             config["train_para"]["batch_size"],
             config["model_para"]["num_atoms"],
         )
-        try:
-            valid_auc = roc_auc_score(
-                np.array(y_true),
-                y_pred,
-                multi_class="raise",
-            )
-        except:
-            valid_auc = np.nan
 
-        valid_acc = accuracy_score(y_true, y_pred > 0.5)
-
-        print(
-            "Train ACC: {} Train AUC: {}\nValid ACC: {} Valid AUC: {}\n".format(
-                train_acc, train_auc, valid_acc, valid_auc
+        valid_metrics = compute_metrics(y_true_val, y_pred_val, is_regression)
+        if is_regression:
+            print(
+                "Valid Loss (mfrac): {:.4f} | Valid Loss (ee): {:.4f} | Avg Valid Loss: {:.4f}".format(
+                    valid_metrics["loss_mfrac"],
+                    valid_metrics["loss_ee"],
+                    valid_metrics["loss"],
+                )
             )
-        )
+        else:
+            print(
+                "Valid ACC: {} | Valid AUC: {}".format(
+                    valid_metrics["acc"], valid_metrics["auc"]
+                )
+            )
 
         if args.log_dir != "":
-            writer.add_scalar("valid/auc", valid_auc, epoch)
-            writer.add_scalar("train/auc", train_auc, epoch)
+            if is_regression:
+                writer.add_scalar("train/loss", train_metrics["loss"], epoch)
+                writer.add_scalar("valid/loss", valid_metrics["loss"], epoch)
+            else:
+                writer.add_scalar("train/auc", train_metrics["auc"], epoch)
+                writer.add_scalar("valid/auc", valid_metrics["auc"], epoch)
 
-        if (not np.isnan(valid_auc) and valid_auc > best_valid_auc) or (
-            np.isnan(valid_auc) and valid_acc >= best_valid_acc
-        ):
-            best_valid_acc = valid_acc
-            best_valid_auc = valid_auc
+        current_valid_metric = (
+            valid_metrics["loss"] if is_regression else valid_metrics["auc"]
+        )
+        mode = "regression" if is_regression else "classification"
+        if check_improved(current_valid_metric, best_valid_metric, mode):
+            best_valid_metric = current_valid_metric
             if checkpoint_dir != "":
                 print("Saving checkpoint...")
                 checkpoint = {
@@ -499,7 +540,7 @@ if __name__ == "__main__":
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scheduler_state_dict": scheduler.state_dict(),
-                    "best_val_auc": best_valid_auc,
+                    "best_valid_metric": best_valid_metric,
                     "num_params": num_params,
                 }
                 torch.save(checkpoint, checkpoint_dir.as_posix())
@@ -512,8 +553,10 @@ if __name__ == "__main__":
             )
 
         scheduler.step()
-        print("Best ACC so far: {}".format(best_valid_acc))
-        print("Best AUC so far: {}".format(best_valid_auc))
+        if is_regression:
+            print("Best Avg Valid Loss so far: {:.4f}".format(best_valid_metric))
+        else:
+            print("Best AUC so far: {}".format(best_valid_metric))
 
         if early_stop_patience == early_stop_step:
             print("Early stop!")
