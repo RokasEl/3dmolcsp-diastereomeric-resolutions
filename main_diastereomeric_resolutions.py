@@ -1,10 +1,12 @@
 """
+Modified from the original file to train the model for diastereomeric resolutions.
 Date: 2022-11-23 11:29:36
 LastEditors: yuhhong
 LastEditTime: 2022-12-12 12:57:28
 """
 
 import argparse
+from typing import Literal
 import numpy as np
 import pandas as pd
 import pickle
@@ -87,7 +89,7 @@ SOLVENT_MAP = {
     "CC(C)OC(C)C": "CC(C)OC(C)C",
     "ClCCl": "ClCCl",
 }
-UNIQUE_SOLVENT_VALUES = {smi for smi in SOLVENT_MAP.values()} 
+UNIQUE_SOLVENT_VALUES = {smi for smi in SOLVENT_MAP.values()}
 SOLVENT_ENCODING = {smi: i for i, smi in enumerate(UNIQUE_SOLVENT_VALUES)}
 
 
@@ -108,15 +110,68 @@ def get_solvent_encoding(df: pd.DataFrame) -> torch.Tensor:
     return solv1_onehot * solv_1_fraction + solv2_onehot * (1 - solv_1_fraction)
 
 
-def get_label_balanced_sampler(labels: torch.Tensor) -> WeightedRandomSampler:
-    class_counts = torch.bincount(labels)
-    print(f"Class counts: {class_counts}")
-    class_weights = 1.0 / class_counts.float()
-    weights = class_weights[labels]
-    weights /= weights.sum()
+def transform_regression_to_classification_torch(
+    regression_values: torch.Tensor,
+) -> torch.Tensor:
+    """Transforms regression values to classification classes (0, 1, 2)."""
+    classification_values = torch.ones_like(regression_values) * 2
+    classification_values[regression_values < 0.66] = 1
+    classification_values[regression_values <= 0.33] = 0
+    return classification_values
+
+
+def calculate_classifier_weights_torch(
+    experimental_classes: torch.Tensor,
+) -> torch.Tensor:
+    """Calculates inverse probability weights for classification."""
+    class_counts = torch.bincount(experimental_classes)
+    weights = (
+        1.0 / class_counts[experimental_classes]
+    )  # Directly index with class labels
+    return weights
+
+
+def generate_sample_weights(
+    experimental_values: torch.Tensor, mode: Literal["classification", "regression"]
+) -> torch.Tensor:
+    """Generates weights based on mode (classification or regression)."""
+    values = experimental_values.flatten()
+    if mode == "classification":
+        return calculate_classifier_weights_torch(values.long())
+    elif mode == "regression":
+        classification_values = transform_regression_to_classification_torch(values)
+        return calculate_classifier_weights_torch(classification_values.long())
+    else:
+        raise ValueError(
+            f"Invalid mode: {mode}. Choose 'classification' or 'regression'."
+        )
+
+
+def get_label_balanced_sampler(
+    labels: TensorDataset, mode: Literal["classification", "regression"]
+) -> WeightedRandomSampler:
+    """
+    Generates a weighted random sampler for balanced labels, supporting multi-channel labels.
+
+    Args:
+        labels (TensorDataset): TensorDataset of labels (even for single channel).
+        mode (Literal["classification", "regression"]): 'classification' or 'regression' mode.
+
+    Returns:
+        WeightedRandomSampler: A sampler that weights samples to balance labels.
+    """
+    if not isinstance(labels, TensorDataset):
+        raise TypeError("Labels must be a TensorDataset.")
+
+    channel_weights_list = [
+        generate_sample_weights(channel_labels, mode=mode)
+        for channel_labels in labels.tensors
+    ]
+    combined_weights = torch.stack(channel_weights_list).sum(dim=0)
+    normalized_weights = combined_weights / combined_weights.sum()
     sampler = WeightedRandomSampler(
-        weights=weights.cpu().numpy().flatten(), # type: ignore
-        num_samples=len(weights),
+        weights=normalized_weights.cpu().numpy().flatten(),  # type: ignore
+        num_samples=len(normalized_weights),
         replacement=True,
     )
     return sampler
@@ -247,6 +302,10 @@ if __name__ == "__main__":
     model = MolNet_Diastereomeric_resolutions(config["model_para"], args.device).to(
         device
     )
+    is_regression = config["model_para"]["out_channels"] == 2
+    print(
+        f"Will train model in {'regression' if is_regression else 'classification'} mode"
+    )
     num_params = sum(p.numel() for p in model.parameters())
     # print(f'{str(model)} #Params: {num_params}')
     print("#Params: {}".format(num_params))
@@ -288,7 +347,13 @@ if __name__ == "__main__":
         separator_supp, num_points=config["model_para"]["num_atoms"], flipping=False
     )
     solvent_set = TensorDataset(get_solvent_encoding(df))
-    labels = TensorDataset(torch.tensor(df["success"].values))
+    if is_regression:
+        labels = TensorDataset(
+            torch.tensor(df["mass_balance_solid"].values),
+            torch.tensor(df["ee_in_solid"].values).abs(),
+        )
+    else:
+        labels = TensorDataset(torch.tensor(df["success"].values))
 
     train_set = StackDataset(
         reactant_set, reactant_set_ena, separator_set, solvent_set, labels
@@ -298,7 +363,7 @@ if __name__ == "__main__":
     val_size = len(train_set) - train_size
     train_dataset, val_dataset = random_split(train_set, [train_size, val_size])
     *_, train_labels = train_dataset.dataset.datasets
-    train_sampler = get_label_balanced_sampler(train_labels[:][0])
+    train_sampler = get_label_balanced_sampler(train_labels, mode="regression" if is_regression else "classification")
     train_loader = DataLoader(
         train_set,
         batch_size=config["train_para"]["batch_size"],

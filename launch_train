@@ -1,0 +1,39 @@
+#!/bin/bash
+
+#SBATCH -J diastereomer_training
+#SBATCH -A LJC-RE344-SL2-GPU
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --time=06:00:00
+#SBATCH --mail-type END
+#SBATCH --mail-type FAIL
+#SBATCH --output=R-%x_slurm.log
+#SBATCH -p ampere
+#SBATCH --array=0-4
+
+# Load libraries
+. /etc/profile.d/modules.sh
+module purge
+module load rhel8/default-amp
+
+# Python
+source ~/.bashrc
+micromamba activate genesis
+
+# --- Configuration ---
+CONFIG_DIR="./data/RetrospectiveScaffoldSplit"  # Directory containing the YAML config files
+BASE_CONFIG_NAME="molnet_train_" # Base name of config file (without index and .yaml)
+# --- End Configuration ---
+
+CONFIG_PATH="${CONFIG_DIR}/${BASE_CONFIG_NAME}${SLURM_ARRAY_TASK_ID}_all.yaml"
+
+if [ ! -f "${CONFIG_PATH}" ]; then
+  echo "Error: Configuration file not found: ${CONFIG_PATH}" >&2  # Redirect to stderr
+  exit 1
+fi
+
+echo "Running main_diastereomeric_resolutions.py with config: ${CONFIG_PATH}"
+python main_diastereomeric_resolutions.py --config "${CONFIG_PATH}"
+
+echo "Finished job array task ${SLURM_ARRAY_TASK_ID}."

@@ -373,10 +373,7 @@ class MolNet_Diastereomeric_resolutions(nn.Module):
             out_dim=args["out_channels"],
             dropout=args["dropout"],
         )
-        if args["out_channels"] == 1:
-            self.activation = nn.Sigmoid()
-        else:
-            self.activation = nn.Softmax(dim=1)
+        self.activation = nn.Sigmoid() # always use sigmoid for diastereomeric resolutions
 
     def forward(
         self, *components: torch.Tensor, solvent: torch.Tensor, idx_base: torch.Tensor
