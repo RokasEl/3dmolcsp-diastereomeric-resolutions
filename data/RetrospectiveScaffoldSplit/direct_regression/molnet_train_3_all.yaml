@@ -5,7 +5,7 @@ paths:
   train_data: '/home/re344/rds/hpc-work/DiastereomericResolutions/Data/RetrospectiveScaffoldSplit/train_3_all.csv'
   index_file: "/home/re344/rds/hpc-work/3dmolcsp-diastereomeric-resolutions/data/smiles_to_index.pkl"
   all_data: '/home/re344/rds/hpc-work/3dmolcsp-diastereomeric-resolutions/data/all_molecules_etkdgv3.sdf' # for k-fold
-  test_data: '/home/re344/rds/hpc-work/DiastereomericResolutions/Data/RetrospectiveScaffoldSplit/test_3_all.csv' # for inference
+  test_data: '/home/re344/rds/hpc-work/DiastereomericResolutions/Data/RetrospectiveScaffoldSplit/test_3.csv' # for inference
   model_checkpoint: '/home/re344/rds/hpc-work/3dmolcsp-diastereomeric-resolutions/checkpoints/direct_regression/molnet_train_3_all.pt'
 
 model_para:
@@ -27,6 +27,7 @@ train_para:
   lr: 0.0001
   num_workers: 0
   weight_decay: 0.01
+  transfer: False
   scheduler:
     milestones: [10, 20, 40]
     gamma: 0.5

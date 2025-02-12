@@ -422,35 +422,28 @@ if __name__ == "__main__":
     else:
         best_valid_metric = -float("inf")
 
+    if config["train_para"]["transfer"]:
+        print("Load the pretrained encoder...")
+        transfer_from_path = config["paths"]["transfer_model"]
+        state_dict = torch.load(transfer_from_path, map_location=device)[
+            "model_state_dict"
+        ]
+        encoder_dict = {}
+        for name, param in state_dict.items():
+            if name.startswith("encoder"):
+                encoder_dict[name] = param
+        incompatible_keys = model.load_state_dict(encoder_dict, strict=False)
+        all_keys = set(model.state_dict().keys())
+        loaded_keys = all_keys - set(incompatible_keys.missing_keys)
+        print(f"Loaded keys: {loaded_keys}")
+
     if args.resume_path != "":
-        if args.transfer:
-            print("Load the pretrained encoder...")
-            state_dict = torch.load(args.resume_path, map_location=device)[
-                "model_state_dict"
-            ]
-            encoder_dict = {}
-            for name, param in state_dict.items():
-                if name.startswith("encoder"):
-                    encoder_dict[name] = param
-            model.load_state_dict(encoder_dict, strict=False)
-        else:
-            print("Load the checkpoints...")
-            model.load_state_dict(
-                torch.load(args.resume_path, map_location=device)["model_state_dict"]
-            )
-            optimizer.load_state_dict(
-                torch.load(args.resume_path, map_location=device)[
-                    "optimizer_state_dict"
-                ]
-            )
-            scheduler.load_state_dict(
-                torch.load(args.resume_path, map_location=device)[
-                    "scheduler_state_dict"
-                ]
-            )
-            best_valid_auc = torch.load(args.resume_path, map_location=device)[
-                "best_val_auc"
-            ]
+        print("Load the checkpoints...")
+        checkpoint = torch.load(args.resume_path, map_location=device)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        best_valid_metric = checkpoint["best_valid_metric"]
 
     model.to(device)
 
