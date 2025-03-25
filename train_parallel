@@ -1,0 +1,17 @@
+#!/bin/bash
+
+CONFIG_PATH_BASE="./data/RetrospectiveScaffoldSplit/finetune_regression_from_classification/"
+seeds=(42 43 44 45 46)
+
+for train_idx in {0..4}; do
+  CONFIG_PATH="${CONFIG_PATH_BASE}/molnet_train_${train_idx}.yaml"
+  for seed in "${seeds[@]}"; do
+    command="python main_diastereomeric_resolutions.py --config ${CONFIG_PATH} --seed $seed"
+
+    echo "Starting job with seed: $seed"
+    eval "$command" &
+  done
+  wait
+done
+
+echo "All jobs completed."

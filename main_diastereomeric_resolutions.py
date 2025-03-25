@@ -303,6 +303,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--device", type=int, default=0, help="which gpu to use if any (default: 0)"
     )
+    parser.add_argument("--seed", type=int, default=42, help="random seed")
     parser.add_argument(
         "--no_cuda", type=bool, default=False, help="enables CUDA training"
     )
@@ -310,7 +311,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.cuda = not args.no_cuda and torch.cuda.is_available()
 
-    set_seed(42)
+    set_seed(args.seed)
 
     # load the configuration file
     with open(args.config, "r") as f:
@@ -425,6 +426,7 @@ if __name__ == "__main__":
     if config["train_para"]["transfer"]:
         print("Load the pretrained encoder...")
         transfer_from_path = config["paths"]["transfer_model"]
+        transfer_from_path = transfer_from_path.replace(".pt", f"_seed_{args.seed}.pt")
         state_dict = torch.load(transfer_from_path, map_location=device)[
             "model_state_dict"
         ]
@@ -449,6 +451,7 @@ if __name__ == "__main__":
 
     if config["paths"]["model_checkpoint"] != "":
         checkpoint_dir = pathlib.Path(config["paths"]["model_checkpoint"])
+        checkpoint_dir = checkpoint_dir.parent / checkpoint_dir.name.replace(".pt", f"_seed_{args.seed}.pt")
         checkpoint_dir.parent.mkdir(parents=True, exist_ok=True)
     else:
         checkpoint_dir = ""

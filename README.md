@@ -1,8 +1,10 @@
-# A fork of 3DMolCSP to run comparative experiments against the [Diastereomeric Resolutions](...) package
+# A fork of 3DMolCSP to run comparative experiments against the [Diastereomeric Resolutions](https://github.com/RokasEl/DiastereomericResolutions) paper
 
 ## Changes made to the original code
 
 In the `./notebooks` directory, there are notebooks showing the needed data preprocessing. After generating the SDF files, we used the `./preprocess/gen_conformers.py` script to generate the 3D conformations. Note, we modified the script to remove getting the column speed ratio from the SDF file since our data correspond to diastereomeric salt resolutions rather than chiral columns.
+
+The models were trained using the `./main_diastereomeric_resolutions.py` script and evaluated in the `./evaluate_diastreomeric_resolutions.ipynb` notebook.
 
 
 Original README.md content below:

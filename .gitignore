@@ -175,3 +175,4 @@ logs/
 *.sdf
 *.pkl
 checkpoints/
+*.npz
